@@ -1,0 +1,38 @@
+name: Build iPhone IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build arm64 iPhone app
+        shell: bash
+        run: |
+          set -euo pipefail
+          app=build/Payload/WeightJournal.app
+          mkdir -p "$app"
+          cp ios/Info.plist "$app/Info.plist"
+          plutil -lint "$app/Info.plist"
+          xcrun --sdk iphoneos swiftc -parse-as-library -O \
+            -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -target arm64-apple-ios17.0 ios/Journal.swift -o "$app/WeightJournal"
+          lipo -verify_arch arm64 "$app/WeightJournal"
+          xcrun vtool -show-build "$app/WeightJournal"
+          (cd build && zip -qr WeightJournal-iPhone16Pro.ipa Payload)
+          unzip -t build/WeightJournal-iPhone16Pro.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WeightJournal-iPhone16Pro
+          path: build/WeightJournal-iPhone16Pro.ipa
+          if-no-files-found: error
