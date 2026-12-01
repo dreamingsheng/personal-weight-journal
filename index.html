@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://api.github.com; base-uri 'none'; form-action 'none'">
 <title>体重与用药日记</title>
 <style>
 *{box-sizing:border-box}
@@ -31,6 +31,10 @@ button:hover{background:#124b3c}
 button:disabled{opacity:.5;cursor:default}
 :focus-visible{outline:3px solid #a65012;outline-offset:2px}
 .history{margin-top:14px}
+.cloud{margin-bottom:14px}
+.cloud summary{cursor:pointer;font-weight:650}
+.cloud form,.cloud details{margin-top:10px}
+.cloud form[hidden]{display:none}
 .plan{margin-bottom:14px;background:linear-gradient(140deg,#fff 50%,#f0f9f4)}
 .schedule{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr));gap:12px;margin:14px 0}
 .plan p+p{margin-top:8px}
@@ -51,6 +55,18 @@ canvas[hidden]{display:none}
 <body>
 <main>
 <header><h1>体重与用药日记</h1><p>记录每次称重和奥利司他服用时间。</p></header>
+<section class="panel cloud" aria-labelledby="cloudTitle">
+<div class="toolbar"><h2 id="cloudTitle">云端同步</h2><button id="syncAgain" type="button" class="secondary" hidden>立即同步</button></div>
+<p class="muted" role="status" id="syncStatus">正在检查连接…</p>
+<details id="cloudSettings"><summary>连接设置</summary>
+<form id="cloudForm">
+<small>在 GitHub 创建细粒度令牌，选择 Only select repositories，仅勾选 personal-weight-journal-data，授予 Contents 读写权限。令牌保存在当前浏览器。<a href="https://github.com/settings/personal-access-tokens/new?name=WeightJournal&amp;target_name=dreamingsheng&amp;contents=write" target="_blank" rel="noopener noreferrer">创建令牌</a></small>
+<label>GitHub 细粒度令牌<input id="cloudToken" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required></label>
+<button>连接并合并已有记录</button>
+</form>
+<button type="button" class="secondary" id="disconnect" hidden>清除本浏览器的令牌</button>
+</details>
+</section>
 <section class="panel plan" aria-labelledby="planTitle">
 <h2 id="planTitle">明天的提醒</h2>
 <p>起床后把药放进随身包。你提供的计划是午餐后、晚餐后各 1 粒。用餐结束时核对说明书，服用后记下实际时间。</p>
@@ -59,8 +75,8 @@ canvas[hidden]{display:none}
 <form id="planForm">
 <div class="schedule">
 <label>提醒日期<input id="planDate" type="date" required></label>
-<label>起床带药<input id="wakeTime" type="time" value="07:00" required></label>
-<label>午餐提醒<input id="lunchTime" type="time" value="12:30" required></label>
+<label>起床带药<input id="wakeTime" type="time" value="08:30" required></label>
+<label>午餐提醒<input id="lunchTime" type="time" value="12:05" required></label>
 <label>晚餐提醒<input id="dinnerTime" type="time" value="18:30" required></label>
 </div>
 <button>下载手机日历提醒</button>
@@ -96,31 +112,30 @@ canvas[hidden]{display:none}
 <div class="toolbar"><h2>历史记录</h2><button class="secondary" id="export" disabled>导出 CSV</button></div>
 <p class="muted" id="empty">还没有记录。</p>
 <ul id="history"></ul>
-<small>记录仅保存在当前浏览器。换设备或清除浏览器数据前，可导出 CSV 留存。</small>
+<small>记录先保存在当前浏览器。连接后，体重和用药记录会与 iPhone App 同步，也可导出 CSV 留存。</small>
 </section>
 </main>
+<script src="journal-sync.js"></script>
 <script>
 const $ = id => document.getElementById(id);
-const key = 'personal-weight-journal-v1';
 const pad = n => String(n).padStart(2, '0');
 function localTime(date = new Date()) {
   return [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join('-')
     + 'T' + pad(date.getHours()) + ':' + pad(date.getMinutes());
 }
 function read() {
-  const saved = JSON.parse(localStorage.getItem(key) ?? '[]');
-  if (!Array.isArray(saved)) throw new Error('Invalid records');
-  return saved;
+  return JournalSync.readLocal().entries;
 }
-function update(change, message) {
+async function update(change, message) {
   try {
-    localStorage.setItem(key, JSON.stringify(change(read())));
+    await change();
   } catch {
     $('status').textContent = '保存失败，请检查浏览器是否允许本地存储。';
     return false;
   }
   render();
   $('status').textContent = message;
+  scheduleSync();
   return true;
 }
 function draw(weights) {
@@ -185,7 +200,7 @@ function render() {
     remove.textContent = '删除';
     remove.setAttribute('aria-label', '删除 ' + details.textContent);
     remove.onclick = () => {
-      if (confirm('删除这笔记录？')) update(items => items.filter(item => item.id !== record.id), '已删除记录。');
+      if (confirm('删除这笔记录？')) update(() => JournalSync.remove(record.id), '已删除记录。');
     };
     row.append(details, remove);
     return row;
@@ -199,19 +214,19 @@ function save(kind, input, kg) {
     return false;
   }
   const record = { id: globalThis.crypto?.randomUUID?.() ?? Date.now() + '-' + Math.random(), kind, time: input.value, kg };
-  return update(items => [record, ...items], '记录已保存。');
+  return update(() => JournalSync.add(record), '记录已保存。');
 }
 $('weightTime').value = $('doseTime').value = localTime();
-$('weightForm').onsubmit = event => {
+$('weightForm').onsubmit = async event => {
   event.preventDefault();
-  if (save('weight', $('weightTime'), $('weight').valueAsNumber)) {
+  if (await save('weight', $('weightTime'), $('weight').valueAsNumber)) {
     $('weight').value = '';
     $('weightTime').value = localTime();
   }
 };
-$('doseForm').onsubmit = event => {
+$('doseForm').onsubmit = async event => {
   event.preventDefault();
-  if (save('dose', $('doseTime'))) $('doseTime').value = localTime();
+  if (await save('dose', $('doseTime'))) $('doseTime').value = localTime();
 };
 $('doseNow').onclick = () => { $('doseTime').value = localTime(); };
 $('export').onclick = () => {
@@ -256,10 +271,71 @@ $('planForm').onsubmit = event => {
   ];
   download(calendar(date, reminders), 'text/calendar', '日记提醒-' + date + '.ics');
 };
+let busy = false;
+let requested = false;
+async function scheduleSync() {
+  requested = true;
+  if (busy) return;
+  busy = true;
+  try {
+    while (requested) {
+      requested = false;
+      const token = localStorage.getItem(JournalSync.tokenKey);
+      $('cloudForm').hidden = !!token;
+      $('disconnect').hidden = $('syncAgain').hidden = !token;
+      if (!token) {
+        $('syncStatus').textContent = '使用本机记录。连接私有 GitHub 仓库后，打开即同步。';
+        continue;
+      }
+      $('syncStatus').textContent = '正在同步体重和用药记录…';
+      try {
+        await JournalSync.syncOnce(token);
+        $('syncStatus').textContent = '已同步 · ' + new Date().toLocaleTimeString('zh-CN');
+      } catch (error) {
+        const info = error instanceof TypeError || error.name === 'TimeoutError'
+          ? '暂时无法联网，请稍后重试。' : error.message;
+        $('syncStatus').textContent = '尚未同步，本机记录已保留。' + info;
+      }
+      render();
+    }
+  } catch {
+    $('syncStatus').textContent = '无法读取本地存储，请检查浏览器设置。';
+  } finally {
+    busy = false;
+  }
+}
+$('cloudForm').onsubmit = event => {
+  event.preventDefault();
+  const input = $('cloudToken');
+  const token = input.value.trim();
+  if (!token.startsWith('github_pat_')) {
+    $('syncStatus').textContent = '请使用 GitHub 细粒度令牌（以 github_pat_ 开头）。';
+    return;
+  }
+  try {
+    localStorage.setItem(JournalSync.tokenKey, token);
+    input.value = '';
+    $('cloudSettings').open = false;
+    scheduleSync();
+  } catch {
+    $('syncStatus').textContent = '无法保存连接，请检查浏览器存储设置。';
+  }
+};
+$('disconnect').onclick = () => {
+  localStorage.removeItem(JournalSync.tokenKey);
+  scheduleSync();
+};
+$('syncAgain').onclick = scheduleSync;
 window.addEventListener('resize', render);
-window.addEventListener('storage', event => { if (event.key === key || event.key === null) render(); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) render(); });
+window.addEventListener('online', scheduleSync);
+window.addEventListener('pageshow', event => { if (event.persisted) scheduleSync(); });
+window.addEventListener('storage', event => {
+  if ([JournalSync.key, JournalSync.legacyKey, null].includes(event.key)) render();
+  if ([JournalSync.tokenKey, JournalSync.legacyKey, null].includes(event.key)) scheduleSync();
+});
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { render(); scheduleSync(); } });
 render();
+scheduleSync();
 </script>
 </body>
 </html>
