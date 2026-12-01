@@ -448,13 +448,14 @@ private struct JournalView: View {
     }
 
     private func refreshReminderStatus() async {
-        if #available(iOS 26.0, *), let alarms = try? JournalAlarms.count(), alarms > 0 {
-            reminderStatus = "已开启 \(alarms) 项响铃闹钟。"
-            return
-        }
         let pending = await UNUserNotificationCenter.current().pendingNotificationRequests()
         let count = pending.filter { ReminderPlan.identifiers.contains($0.identifier) }.count
-        reminderStatus = count == 0 ? "尚无待发送的计划提醒。" : "已开启 \(count) 项系统提醒。"
+        var types: [String] = []
+        if count > 0 { types.append("\(count) 项系统通知") }
+        if #available(iOS 26.0, *), let alarms = try? JournalAlarms.count(), alarms > 0 {
+            types.append("\(alarms) 项响铃闹钟")
+        }
+        reminderStatus = types.isEmpty ? "尚无待发送的计划提醒。" : "已开启" + types.joined(separator: "和") + "。"
     }
 
     private func cancelPlan() {
@@ -490,7 +491,6 @@ private struct JournalView: View {
             }
             let data = try JSONEncoder().encode(selected)
             try await JournalAlarms.replacePlan(events)
-            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ReminderPlan.identifiers)
             storedPlan = data
             await refreshReminderStatus()
         } catch {
@@ -526,7 +526,6 @@ private struct JournalView: View {
             let previous = await center.pendingNotificationRequests().filter { ReminderPlan.identifiers.contains($0.identifier) }
             do {
                 for request in requests { try await center.add(request) }
-                if #available(iOS 26.0, *) { try JournalAlarms.cancelPlan() }
             } catch {
                 center.removePendingNotificationRequests(withIdentifiers: ReminderPlan.identifiers)
                 for request in previous { try? await center.add(request) }
