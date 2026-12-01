@@ -5,6 +5,8 @@ on:
   push:
     paths:
       - 'ios/**'
+      - 'tests/**'
+      - 'journal-sync.js'
       - '.github/workflows/ios.yml'
 
 permissions:
@@ -12,21 +14,28 @@ permissions:
 
 jobs:
   ipa:
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
+      - name: Verify web and native journal compatibility
+        run: |
+          swiftc ios/CloudSync.swift tests/native-sync.swift -o "$RUNNER_TEMP/test-journal"
+          node tests/sync-tests.cjs "$RUNNER_TEMP/test-journal"
       - name: Build arm64 iPhone app
         shell: bash
         run: |
           set -euo pipefail
           app=build/Payload/WeightJournal.app
           mkdir -p "$app"
-          cp ios/Info.plist "$app/Info.plist"
+          if ! command -v xcodegen >/dev/null; then brew install xcodegen; fi
+          xcodegen generate --spec ios/project.yml
+          xcodebuild -project ios/WeightJournal.xcodeproj -scheme WeightJournal \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/JournalBuild" CODE_SIGNING_ALLOWED=NO build
+          ditto "$RUNNER_TEMP/JournalBuild/Build/Products/Release-iphoneos/WeightJournal.app" "$app"
           plutil -lint "$app/Info.plist"
-          xcrun --sdk iphoneos swiftc -parse-as-library -O \
-            -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
-            -target arm64-apple-ios17.0 ios/Journal.swift -o "$app/WeightJournal"
+          test -s "$app/Metadata.appintents/extract.actionsdata"
           lipo "$app/WeightJournal" -verify_arch arm64
           xcrun vtool -show-build "$app/WeightJournal"
           (cd build && zip -qr WeightJournal-iPhone16Pro.ipa Payload)

@@ -5,6 +5,15 @@ import UserNotifications
 
 private let green = Color(red: 0.08, green: 0.33, blue: 0.26)
 
+@MainActor
+final class JournalEntryRoute: ObservableObject {
+    static let shared = JournalEntryRoute()
+    @Published private(set) var pending = false
+
+    func open() { pending = true }
+    func consume() { pending = false }
+}
+
 final class NotificationDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(
         _ application: UIApplication,
@@ -21,6 +30,17 @@ final class NotificationDelegate: NSObject, UIApplicationDelegate, UNUserNotific
     ) {
         completion([.banner, .list, .sound])
     }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completion: @escaping () -> Void
+    ) {
+        if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
+            Task { @MainActor in JournalEntryRoute.shared.open() }
+        }
+        completion()
+    }
 }
 
 @main
@@ -32,12 +52,6 @@ struct JournalApp: App {
     }
 }
 
-private struct Entry: Codable, Identifiable {
-    let id: UUID
-    let time: Date
-    let weight: Double?
-}
-
 private struct ReminderPlan: Codable {
     var day: Date
     var wake: Int
@@ -46,38 +60,54 @@ private struct ReminderPlan: Codable {
 
     static var tomorrow: Self {
         let next = Calendar.current.date(byAdding: .day, value: 1, to: Date()) ?? Date()
-        return Self(day: next, wake: 420, lunch: 750, dinner: 1110)
+        return Self(day: next, wake: 510, lunch: 725, dinner: 1110)
     }
 
     static let identifiers = ["carry", "lunch", "dinner"]
 
-    func requests(calendar: Calendar, now: Date) -> [UNNotificationRequest]? {
-        let messages = [
-            ("起床带药", "把药放进随身包。"),
-            ("午餐记录提醒", "核对这餐和药品说明书。服用后记下实际时间。"),
-            ("晚餐记录提醒", "核对这餐和药品说明书。服用后记下实际时间。")
-        ]
-        var requests: [UNNotificationRequest] = []
+    func events(calendar: Calendar, now: Date) -> [(kind: String, time: Date)]? {
+        var result: [(kind: String, time: Date)] = []
         for (index, minute) in [wake, lunch, dinner].enumerated() {
             var date = calendar.dateComponents([.year, .month, .day], from: day)
             date.hour = minute / 60
             date.minute = minute % 60
             date.second = 0
             guard let fire = calendar.date(from: date), fire > now else { return nil }
+            result.append((kind: Self.identifiers[index], time: fire))
+        }
+        return result
+    }
+
+    func requests(calendar: Calendar, now: Date) -> [UNNotificationRequest]? {
+        guard let events = events(calendar: calendar, now: now) else { return nil }
+        let messages = [
+            ("起床带药", "把药放进随身包。"),
+            ("午餐记录提醒", "核对这餐和药品说明书。服用后记下实际时间。"),
+            ("晚餐记录提醒", "核对这餐和药品说明书。服用后记下实际时间。")
+        ]
+        return events.enumerated().map { index, event in
+            let date = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: event.time)
             let content = UNMutableNotificationContent()
             content.title = messages[index].0
             content.body = messages[index].1
             content.sound = .default
             let trigger = UNCalendarNotificationTrigger(dateMatching: date, repeats: false)
-            requests.append(UNNotificationRequest(identifier: Self.identifiers[index], content: content, trigger: trigger))
+            return UNNotificationRequest(identifier: event.kind, content: content, trigger: trigger)
         }
-        return requests
     }
 }
 
+@MainActor
 private struct JournalView: View {
-    @AppStorage("journal.entries") private var storedEntries = Data()
+    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var entryRoute = JournalEntryRoute.shared
     @AppStorage("journal.plan") private var storedPlan = Data()
+    @State private var journal = JournalState()
+    @State private var tokenInput = ""
+    @State private var connected = false
+    @State private var syncStatus = ""
+    @State private var syncTask: Task<Void, Never>?
+    @State private var syncEpoch = 0
     @State private var plan = ReminderPlan.tomorrow
     @State private var entryTime = Date()
     @State private var weightText = ""
@@ -85,12 +115,11 @@ private struct JournalView: View {
     @State private var reminderStatus = ""
     @State private var scheduling = false
     @State private var tab = 0
+    @State private var quickEntry = false
 
-    private var entries: [Entry] {
-        (try? JSONDecoder().decode([Entry].self, from: storedEntries)) ?? []
-    }
-
-    private var weights: [Entry] { entries.filter { $0.weight != nil } }
+    private var entries: [SharedEntry] { journal.entries }
+    private var weights: [SharedEntry] { entries.filter { $0.weight != nil } }
+    private let journalKey = "journal.shared.v1"
 
     var body: some View {
         TabView(selection: $tab) {
@@ -115,8 +144,12 @@ private struct JournalView: View {
                         DatePicker("晚餐提醒", selection: timeBinding($plan.dinner), displayedComponents: .hourAndMinute)
                     }
                     Section {
-                        Button("保存并开启提醒") { Task { await schedule(test: false) } }
-                        Button("测试系统通知（5 秒后）") { Task { await schedule(test: true) } }
+                        if #available(iOS 26.0, *) {
+                            Button("保存并开启响铃闹钟") { Task { await scheduleAlarm(test: false) } }
+                            Button("测试响铃闹钟（10 秒后）") { Task { await scheduleAlarm(test: true) } }
+                        }
+                        Button("保存并开启普通通知") { Task { await schedule(test: false) } }
+                        Button("测试普通通知（5 秒后）") { Task { await schedule(test: true) } }
                         Button("取消计划提醒", role: .destructive, action: cancelPlan)
                     } footer: {
                         Text(reminderStatus.isEmpty ? "允许通知后，iPhone 会在指定时间提醒。" : reminderStatus)
@@ -125,8 +158,7 @@ private struct JournalView: View {
                     Section("用药记录") {
                         Text("餐时提醒用于核对这餐和手头的奥利司他说明书。服用后请记录实际时间。")
                         Button("填写服用记录") {
-                            entryTime = Date()
-                            tab = 0
+                            entryRoute.open()
                         }
                     }
                 }
@@ -141,6 +173,54 @@ private struct JournalView: View {
             }
             .tabItem { Label("提醒", systemImage: "bell") }
             .tag(1)
+
+            NavigationStack {
+                Form {
+                    Section("私有 GitHub 同步") {
+                        if connected {
+                            Button("立即同步", action: startSync)
+                                .disabled(syncTask != nil)
+                            Button("断开同步", role: .destructive, action: disconnectCloud)
+                        } else {
+                            SecureField("GitHub 细粒度令牌", text: $tokenInput)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                            Button("连接并同步", action: connectCloud)
+                                .disabled(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                        if !syncStatus.isEmpty { Text(syncStatus).foregroundStyle(.secondary) }
+                    }
+                    Section("令牌权限") {
+                        Text("请选择 personal-weight-journal-data 私有仓库，授予 Contents 读写权限。令牌仅保存在本机钥匙串。")
+                        Text("离线也可以新增或删除记录。恢复连接后，打开应用或点立即同步来更新其他设备。")
+                    }
+                }
+                .navigationTitle("同步")
+            }
+            .tabItem { Label("同步", systemImage: "arrow.triangle.2.circlepath") }
+            .tag(2)
+        }
+        .onChange(of: entryRoute.pending, initial: true) { _, pending in
+            guard pending else { return }
+            entryTime = Date()
+            tab = 0
+            quickEntry = true
+            entryRoute.consume()
+        }
+        .sheet(isPresented: $quickEntry) {
+            NavigationStack {
+                Form { entryForm }
+                    .navigationTitle("填写记录")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("关闭") { quickEntry = false }
+                        }
+                    }
+            }
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active { loadLocalAndSync() }
         }
     }
 
@@ -162,7 +242,7 @@ private struct JournalView: View {
             Spacer()
             VStack(alignment: .trailing, spacing: 8) {
                 Text("今日服用").font(.subheadline)
-                Text("\(entries.filter { $0.weight == nil && Calendar.current.isDateInToday($0.time) }.count) 次")
+                Text("\(entries.filter { $0.weight == nil && $0.date.map(Calendar.current.isDateInToday) == true }.count) 次")
                     .font(.title.bold()).monospacedDigit()
             }
         }
@@ -186,7 +266,7 @@ private struct JournalView: View {
         } header: {
             Text("新增记录")
         } footer: {
-            Text(status.isEmpty ? "记录保存在这部 iPhone 上。" : status)
+            Text(status.isEmpty ? "记录先保存到本机。连接私有仓库后可在多设备间同步。" : status)
         }
     }
 
@@ -196,8 +276,8 @@ private struct JournalView: View {
                 Text("记录两次体重后显示趋势。").foregroundStyle(.secondary)
             } else {
                 Chart(Array(weights.prefix(30).reversed())) { entry in
-                    if let weight = entry.weight {
-                        LineMark(x: .value("时间", entry.time), y: .value("体重（kg）", weight))
+                    if let weight = entry.weight, let date = entry.date {
+                        LineMark(x: .value("时间", date), y: .value("体重（kg）", weight))
                             .symbol(.circle)
                             .foregroundStyle(green)
                     }
@@ -221,14 +301,20 @@ private struct JournalView: View {
                     } else {
                         Label("奥利司他", systemImage: "pills")
                     }
-                    Text(entry.time, format: .dateTime.year().month().day().hour().minute())
+                    Text(entry.time.replacingOccurrences(of: "T", with: " "))
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
             }
             .onDelete { indices in
-                var updated = entries
-                updated.remove(atOffsets: indices)
-                storeEntries(updated, message: "已删除记录。")
+                let removed = indices.map { entries[$0].id }
+                do {
+                    let current = try readLocal()
+                    try writeLocal(JournalState(entries: current.entries, deleted: current.deleted + removed))
+                    status = "已删除记录。"
+                    startSync()
+                } catch {
+                    status = "删除失败，原记录已保留。"
+                }
             }
         }
     }
@@ -248,19 +334,108 @@ private struct JournalView: View {
             status = "请选择当前或过去的时间。"
             return false
         }
-        let updated = [Entry(id: UUID(), time: entryTime, weight: weight)] + entries
-        return storeEntries(updated.sorted { $0.time > $1.time }, message: "记录已保存。")
-    }
-
-    @discardableResult
-    private func storeEntries(_ records: [Entry], message: String) -> Bool {
-        guard let data = try? JSONEncoder().encode(records) else {
-            status = "保存失败。"
+        do {
+            let current = try readLocal()
+            let entry = SharedEntry(id: UUID().uuidString, time: entryTime, weight: weight)
+            try writeLocal(JournalState(entries: current.entries + [entry], deleted: current.deleted))
+            status = "记录已保存。"
+            startSync()
+            return true
+        } catch {
+            status = "保存失败，已有记录已保留。"
             return false
         }
-        storedEntries = data
-        status = message
-        return true
+    }
+
+    private func readLocal() throws -> JournalState {
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: journalKey) {
+            return try JSONDecoder().decode(JournalState.self, from: data)
+        }
+        let migrated = try JournalState.migrateLegacy(defaults.data(forKey: "journal.entries") ?? Data())
+        defaults.set(try migrated.encoded(), forKey: journalKey)
+        return migrated
+    }
+
+    private func writeLocal(_ state: JournalState) throws {
+        UserDefaults.standard.set(try state.encoded(), forKey: journalKey)
+        journal = state
+    }
+
+    private func loadLocalAndSync() {
+        do {
+            journal = try readLocal()
+            connected = try CloudCredential.load() != nil
+            startSync()
+        } catch {
+            syncStatus = (error as? CloudError ?? .invalidRecords).localizedDescription
+        }
+    }
+
+    private func connectCloud() {
+        let token = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard token.range(of: #"^github_pat_[a-zA-Z0-9_]+$"#, options: .regularExpression) != nil else {
+            syncStatus = "请输入 GitHub 细粒度个人访问令牌。"
+            return
+        }
+        do {
+            try CloudCredential.save(token)
+            tokenInput = ""
+            connected = true
+            startSync()
+        } catch {
+            syncStatus = CloudError.credentials.localizedDescription
+        }
+    }
+
+    private func disconnectCloud() {
+        do {
+            try CloudCredential.remove()
+            syncTask?.cancel()
+            syncTask = nil
+            syncEpoch += 1
+            connected = false
+            tokenInput = ""
+            syncStatus = "已断开同步，本机记录已保留。"
+        } catch {
+            syncStatus = CloudError.credentials.localizedDescription
+        }
+    }
+
+    private func startSync() {
+        guard connected, syncTask == nil else { return }
+        let epoch = syncEpoch
+        syncStatus = "正在同步…"
+        syncTask = Task {
+            defer { if epoch == syncEpoch { syncTask = nil } }
+            do {
+                guard let token = try CloudCredential.load() else { throw CloudError.credentials }
+                let cloud = JournalCloud(token: token)
+                for _ in 0..<5 {
+                    let remote = try await cloud.read()
+                    try Task.checkCancellation()
+                    let current = try readLocal()
+                    let merged = current.merging(remote: remote.state)
+                    if merged != current { try writeLocal(merged) }
+                    if merged != remote.state {
+                        do {
+                            try await cloud.write(merged, sha: remote.sha)
+                        } catch CloudError.conflict {
+                            continue
+                        }
+                        try Task.checkCancellation()
+                        if try readLocal() != merged { continue }
+                    }
+                    syncStatus = "已同步 " + Date().formatted(date: .omitted, time: .shortened)
+                    return
+                }
+                throw CloudError.conflict
+            } catch {
+                if !Task.isCancelled {
+                    syncStatus = (error as? CloudError ?? .transport).localizedDescription
+                }
+            }
+        }
     }
 
     private func timeBinding(_ minutes: Binding<Int>) -> Binding<Date> {
@@ -273,15 +448,54 @@ private struct JournalView: View {
     }
 
     private func refreshReminderStatus() async {
+        if #available(iOS 26.0, *), let alarms = try? JournalAlarms.count(), alarms > 0 {
+            reminderStatus = "已开启 \(alarms) 项响铃闹钟。"
+            return
+        }
         let pending = await UNUserNotificationCenter.current().pendingNotificationRequests()
         let count = pending.filter { ReminderPlan.identifiers.contains($0.identifier) }.count
         reminderStatus = count == 0 ? "尚无待发送的计划提醒。" : "已开启 \(count) 项系统提醒。"
     }
 
     private func cancelPlan() {
-        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ReminderPlan.identifiers)
-        storedPlan = Data()
-        reminderStatus = "已取消计划提醒。"
+        do {
+            if #available(iOS 26.0, *) { try JournalAlarms.cancelPlan() }
+            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ReminderPlan.identifiers)
+            storedPlan = Data()
+            reminderStatus = "已取消计划提醒。"
+        } catch {
+            reminderStatus = "部分闹钟可能仍在，请再次尝试取消。"
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private func scheduleAlarm(test: Bool) async {
+        guard !scheduling else { return }
+        scheduling = true
+        defer { scheduling = false }
+        let selected = plan
+        do {
+            guard try await JournalAlarms.authorize() else {
+                reminderStatus = "请到 iPhone 设置中允许本应用使用闹钟。"
+                return
+            }
+            if test {
+                try await JournalAlarms.scheduleTest()
+                reminderStatus = "测试闹钟将在 10 秒后响铃。"
+                return
+            }
+            guard let events = selected.events(calendar: .current, now: Date()) else {
+                reminderStatus = "请选择未来的日期和时间。"
+                return
+            }
+            let data = try JSONEncoder().encode(selected)
+            try await JournalAlarms.replacePlan(events)
+            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ReminderPlan.identifiers)
+            storedPlan = data
+            await refreshReminderStatus()
+        } catch {
+            reminderStatus = "未能保存闹钟计划，请检查权限后重试。"
+        }
     }
 
     private func schedule(test: Bool) async {
@@ -312,6 +526,7 @@ private struct JournalView: View {
             let previous = await center.pendingNotificationRequests().filter { ReminderPlan.identifiers.contains($0.identifier) }
             do {
                 for request in requests { try await center.add(request) }
+                if #available(iOS 26.0, *) { try JournalAlarms.cancelPlan() }
             } catch {
                 center.removePendingNotificationRequests(withIdentifiers: ReminderPlan.identifiers)
                 for request in previous { try? await center.add(request) }
