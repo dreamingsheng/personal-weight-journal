@@ -1,0 +1,66 @@
+name: 日记邮件提醒
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 23 * * *'
+    - cron: '30 4 * * *'
+    - cron: '30 10 * * *'
+
+permissions: {}
+
+jobs:
+  send:
+    if: github.event_name == 'workflow_dispatch' || (vars.REMINDER_DATE != '' && github.run_attempt == 1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      REMINDER_DATE: ${{ vars.REMINDER_DATE }}
+      SCHEDULE: ${{ github.event.schedule }}
+      SMTP_USER: ${{ secrets.SMTP_USER }}
+      SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+      REMINDER_TO: ${{ secrets.REMINDER_TO }}
+    steps:
+      - name: 向已配置的邮箱发送提醒
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import smtplib
+          import ssl
+          from datetime import datetime
+          from email.message import EmailMessage
+          from zoneinfo import ZoneInfo
+
+          now = datetime.now(ZoneInfo("Asia/Shanghai"))
+          schedule = os.environ["SCHEDULE"]
+          if schedule and os.environ["REMINDER_DATE"] != now.date().isoformat():
+              print("今天没有邮件提醒计划。")
+              raise SystemExit(0)
+
+          user = os.environ["SMTP_USER"]
+          password = os.environ["SMTP_PASSWORD"]
+          recipient = os.environ["REMINDER_TO"]
+          if not all((user, password, recipient)):
+              raise SystemExit("请先在 GitHub Actions Secrets 配置发信账号、SMTP 授权码和收件人。")
+
+          reminders = {
+              "": ("测试邮件", "这是一封日记提醒测试邮件。"),
+              "0 23 * * *": ("起床带药", "起床后，把药放进随身包。"),
+              "30 4 * * *": ("午餐记录提醒", "用餐时核对这餐和药品说明书。服用后请记录实际时间。"),
+              "30 10 * * *": ("晚餐记录提醒", "用餐时核对这餐和药品说明书。服用后请记录实际时间。"),
+          }
+          title, body = reminders[schedule]
+          message = EmailMessage()
+          message["Subject"] = "体重与用药日记 · " + title
+          message["From"] = user
+          message["To"] = recipient
+          message.set_content(body + "\n\nhttps://dreamingsheng.github.io/personal-weight-journal/\n")
+          try:
+              with smtplib.SMTP_SSL("smtp.qq.com", 465, context=ssl.create_default_context(), timeout=20) as smtp:
+                  smtp.login(user, password)
+                  smtp.send_message(message)
+          except (OSError, smtplib.SMTPException):
+              raise SystemExit("邮件发送失败，请检查 QQ 邮箱 SMTP 授权和服务状态。")
+          print("邮件已提交给 SMTP 服务。")
+          PY
