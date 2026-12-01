@@ -113,7 +113,13 @@ const JournalSync = (() => {
     });
     checkToken(token);
     if (response.ok || (body && [409, 422].includes(response.status))) return response;
-    if ([401, 403, 404].includes(response.status)) throw new Error('无法访问日记文件，请检查令牌有效期、仓库选择和 Contents 读写权限。');
+    const stage = body ? '上传记录' : path ? '读取记录' : '连接仓库';
+    if (response.status === 401) throw new Error(stage + '时 GitHub 返回 401：请清除旧令牌，再连接新生成的令牌。');
+    if (response.status === 403) {
+      if (response.headers.get('X-RateLimit-Remaining') === '0') throw new Error(stage + '时已达到 GitHub 请求限额（403），请稍后重试。');
+      throw new Error(stage + '被 GitHub 拒绝（403）。请检查令牌对日记仓库的 Contents ' + (body ? '写入' : '读取') + '权限。');
+    }
+    if (response.status === 404) throw new Error(stage + '时 GitHub 返回 404：请在令牌的 Repository access 中勾选 personal-weight-journal-data。');
     throw new Error('GitHub 返回 ' + response.status + '，请稍后重试。');
   }
 
