@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>体重与用药日记</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#eef4f0;color:#16332c;font:1rem/1.55 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:960px;margin:auto;padding:clamp(16px,4vw,40px)}
+header{background:#164439;color:#fff;border-radius:24px;padding:clamp(22px,5vw,44px);margin-bottom:20px}
+h1{font-size:clamp(1.85rem,5vw,3rem);line-height:1.15;margin:0 0 12px}
+h2{font-size:1.2rem;margin:0 0 14px}
+p{margin:0}
+header p{color:#d1e9de}
+.stats,.forms{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:14px}
+.stats{grid-template-columns:repeat(3,minmax(0,1fr))}
+.panel{background:#fff;border:1px solid #d6e4dd;border-radius:18px;padding:clamp(14px,3vw,24px);min-width:0}
+.stats span,small,.muted{color:#45645b}
+.stats strong{display:block;font-size:clamp(1.1rem,3vw,1.8rem);margin-top:4px}
+form{display:grid;gap:12px;align-content:start}
+form h2{margin:0}
+label{display:grid;gap:4px}
+input,button{font:inherit;border-radius:9px;min-height:44px}
+input{width:100%;min-width:0;padding:8px 10px;border:1px solid #9fb7ab;color:inherit;background:white}
+button{background:#19604d;color:#fff;border:1px solid transparent;padding:8px 14px;cursor:pointer}
+button:hover{background:#124b3c}
+.secondary{background:#eff6f2;color:#18483b;border-color:#cadbd2}
+.secondary:hover{background:#dfede4}
+button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:3px solid #a65012;outline-offset:2px}
+.history{margin-top:14px}
+.toolbar,.row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.toolbar{flex-wrap:wrap;margin-bottom:10px}
+.toolbar h2{margin:0}
+ul{padding:0;margin:0;list-style:none}
+.row{padding:10px 0;border-bottom:1px solid #e4ece7}
+.row time{display:block;color:#45645b;font-size:.9rem}
+.row:last-child{border-bottom:0}
+canvas{width:100%;height:180px;display:block}
+#status{margin:10px 0;min-height:1.55em}
+@media(max-width:550px){.forms{grid-template-columns:1fr}.stats{gap:6px}.stats .panel{padding:10px}.stats span{font-size:.875rem}}
+</style>
+</head>
+<body>
+<main>
+<header><h1>体重与用药日记</h1><p>记录每次称重和奥利司他服用时间。</p></header>
+<section class="stats" aria-label="记录摘要">
+<div class="panel"><span>最近体重</span><strong id="latest">—</strong></div>
+<div class="panel"><span>较上次变化</span><strong id="change">—</strong></div>
+<div class="panel"><span>今日服用次数</span><strong id="today">0 次</strong></div>
+</section>
+<div class="forms">
+<form class="panel" id="weightForm">
+<h2>记录体重</h2>
+<label>体重（kg）<input id="weight" type="number" inputmode="decimal" min="0.1" max="999" step="0.1" placeholder="例如 72.5" required></label>
+<label>称重时间<input id="weightTime" type="datetime-local" required></label>
+<button>保存体重</button>
+</form>
+<form class="panel" id="doseForm">
+<h2>记录奥利司他</h2>
+<label>实际服用时间<input id="doseTime" type="datetime-local" required></label>
+<button>保存服用时间</button>
+<button type="button" class="secondary" id="doseNow">填入当前时间</button>
+</form>
+</div>
+<p id="status" role="status"></p>
+<section class="panel">
+<h2>体重趋势</h2>
+<p class="muted" id="chartEmpty">有两笔体重记录后会显示趋势。</p>
+<canvas id="chart" hidden aria-label="最近 30 笔称重趋势"></canvas>
+</section>
+<section class="panel history">
+<div class="toolbar"><h2>历史记录</h2><button class="secondary" id="export" disabled>导出 CSV</button></div>
+<p class="muted" id="empty">还没有记录。</p>
+<ul id="history"></ul>
+<small>记录仅保存在当前浏览器。换设备或清除浏览器数据前，可导出 CSV 留存。</small>
+</section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const key = 'personal-weight-journal-v1';
+const pad = n => String(n).padStart(2, '0');
+function localTime(date = new Date()) {
+  return [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join('-')
+    + 'T' + pad(date.getHours()) + ':' + pad(date.getMinutes());
+}
+function read() {
+  const saved = JSON.parse(localStorage.getItem(key) ?? '[]');
+  if (!Array.isArray(saved)) throw new Error('Invalid records');
+  return saved;
+}
+function update(change, message) {
+  try {
+    localStorage.setItem(key, JSON.stringify(change(read())));
+  } catch {
+    $('status').textContent = '保存失败，请检查浏览器是否允许本地存储。';
+    return false;
+  }
+  render();
+  $('status').textContent = message;
+  return true;
+}
+function draw(weights) {
+  const canvas = $('chart');
+  canvas.hidden = weights.length < 2;
+  $('chartEmpty').hidden = !canvas.hidden;
+  if (canvas.hidden) return;
+  const values = weights.slice(0, 30).reverse().map(record => record.kg);
+  const width = canvas.clientWidth, height = canvas.clientHeight;
+  const scale = window.devicePixelRatio || 1;
+  canvas.width = width * scale;
+  canvas.height = height * scale;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(scale, scale);
+  const min = Math.min(...values), max = Math.max(...values);
+  const y = value => max === min ? height / 2 : 22 + (max - value) / (max - min) * (height - 44);
+  const x = index => 62 + index / (values.length - 1) * (width - 74);
+  ctx.font = '13px system-ui';
+  ctx.fillStyle = '#45645b';
+  ctx.fillText(max + ' kg', 0, y(max) + 5);
+  if (min !== max) ctx.fillText(min + ' kg', 0, y(min) + 5);
+  ctx.strokeStyle = '#19604d';
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  values.forEach((value, index) => ctx.lineTo(x(index), y(value)));
+  ctx.stroke();
+  ctx.fillStyle = '#19604d';
+  values.forEach((value, index) => {
+    ctx.beginPath();
+    ctx.arc(x(index), y(value), 3, 0, Math.PI * 2);
+    ctx.fill();
+  });
+}
+function render() {
+  let records;
+  try {
+    records = read().sort((a, b) => b.time.localeCompare(a.time));
+  } catch {
+    $('status').textContent = '无法读取本地记录，请检查浏览器存储设置。';
+    return;
+  }
+  const weights = records.filter(record => record.kind === 'weight');
+  const date = localTime().slice(0, 10);
+  const count = records.filter(record => record.kind === 'dose' && record.time.startsWith(date)).length;
+  const delta = weights.length > 1 ? Math.round((weights[0].kg - weights[1].kg) * 10) / 10 : null;
+  $('latest').textContent = weights.length ? weights[0].kg + ' kg' : '—';
+  $('change').textContent = delta === null ? '—' : (delta > 0 ? '+' : '') + delta + ' kg';
+  $('today').textContent = count + ' 次';
+  $('empty').hidden = records.length > 0;
+  $('export').disabled = !records.length;
+  $('history').replaceChildren(...records.map(record => {
+    const row = document.createElement('li');
+    row.className = 'row';
+    const details = document.createElement('div');
+    details.textContent = record.kind === 'weight' ? record.kg + ' kg' : '奥利司他';
+    const time = document.createElement('time');
+    time.dateTime = record.time;
+    time.textContent = record.time.replace('T', ' ');
+    details.append(time);
+    const remove = document.createElement('button');
+    remove.className = 'secondary';
+    remove.textContent = '删除';
+    remove.setAttribute('aria-label', '删除 ' + details.textContent);
+    remove.onclick = () => {
+      if (confirm('删除这笔记录？')) update(items => items.filter(item => item.id !== record.id), '已删除记录。');
+    };
+    row.append(details, remove);
+    return row;
+  }));
+  draw(weights);
+}
+function save(kind, input, kg) {
+  if (!input.value || input.value > localTime()) {
+    $('status').textContent = '请选择当前或过去的时间。';
+    input.focus();
+    return false;
+  }
+  const record = { id: globalThis.crypto?.randomUUID?.() ?? Date.now() + '-' + Math.random(), kind, time: input.value, kg };
+  return update(items => [record, ...items], '记录已保存。');
+}
+$('weightTime').value = $('doseTime').value = localTime();
+$('weightForm').onsubmit = event => {
+  event.preventDefault();
+  if (save('weight', $('weightTime'), $('weight').valueAsNumber)) {
+    $('weight').value = '';
+    $('weightTime').value = localTime();
+  }
+};
+$('doseForm').onsubmit = event => {
+  event.preventDefault();
+  if (save('dose', $('doseTime'))) $('doseTime').value = localTime();
+};
+$('doseNow').onclick = () => { $('doseTime').value = localTime(); };
+$('export').onclick = () => {
+  try {
+    const lines = read().sort((a, b) => b.time.localeCompare(a.time)).map(record =>
+      [record.kind === 'weight' ? '体重' : '奥利司他', record.time.replace('T', ' '), record.kg ?? ''].join(','));
+    const url = URL.createObjectURL(new Blob(['\ufeff类别,本地时间,体重(kg)\r\n' + lines.join('\r\n')], {type:'text/csv;charset=utf-8'}));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = '体重与用药日记.csv';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch {
+    $('status').textContent = '导出失败，请检查浏览器存储设置。';
+  }
+};
+window.addEventListener('resize', render);
+window.addEventListener('storage', event => { if (event.key === key || event.key === null) render(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) render(); });
+render();
+</script>
+</body>
+</html>
