@@ -27,7 +27,7 @@ jobs:
           xcrun --sdk iphoneos swiftc -parse-as-library -O \
             -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
             -target arm64-apple-ios17.0 ios/Journal.swift -o "$app/WeightJournal"
-          lipo -verify_arch arm64 "$app/WeightJournal"
+          lipo "$app/WeightJournal" -verify_arch arm64
           xcrun vtool -show-build "$app/WeightJournal"
           (cd build && zip -qr WeightJournal-iPhone16Pro.ipa Payload)
           unzip -t build/WeightJournal-iPhone16Pro.ipa
