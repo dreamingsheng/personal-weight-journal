@@ -9,14 +9,14 @@
 *{box-sizing:border-box}
 body{margin:0;background:#eef4f0;color:#16332c;font:1rem/1.55 system-ui,"Microsoft YaHei",sans-serif}
 main{max-width:960px;margin:auto;padding:clamp(16px,4vw,40px)}
-header{background:#164439;color:#fff;border-radius:24px;padding:clamp(22px,5vw,44px);margin-bottom:20px}
+header{background:radial-gradient(ellipse at 100% 0%,#327d64,transparent 68%),#103e34;color:#fff;border-radius:24px;padding:clamp(26px,6vw,56px);margin-bottom:20px}
 h1{font-size:clamp(1.85rem,5vw,3rem);line-height:1.15;margin:0 0 12px}
 h2{font-size:1.2rem;margin:0 0 14px}
 p{margin:0}
 header p{color:#d1e9de}
 .stats,.forms{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:14px}
 .stats{grid-template-columns:repeat(3,minmax(0,1fr))}
-.panel{background:#fff;border:1px solid #d6e4dd;border-radius:18px;padding:clamp(14px,3vw,24px);min-width:0}
+.panel{background:#fff;border:1px solid #d6e4dd;border-radius:18px;padding:clamp(14px,3vw,24px);min-width:0;box-shadow:0 4px 16px #16332c08}
 .stats span,small,.muted{color:#45645b}
 .stats strong{display:block;font-size:clamp(1.1rem,3vw,1.8rem);margin-top:4px}
 form{display:grid;gap:12px;align-content:start}
@@ -31,6 +31,10 @@ button:hover{background:#124b3c}
 button:disabled{opacity:.5;cursor:default}
 :focus-visible{outline:3px solid #a65012;outline-offset:2px}
 .history{margin-top:14px}
+.plan{margin-bottom:14px;background:linear-gradient(140deg,#fff 50%,#f0f9f4)}
+.schedule{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr));gap:12px;margin:14px 0}
+.plan p+p{margin-top:8px}
+.plan a{color:#145843}
 .toolbar,.row{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .toolbar{flex-wrap:wrap;margin-bottom:10px}
 .toolbar h2{margin:0}
@@ -47,6 +51,22 @@ canvas[hidden]{display:none}
 <body>
 <main>
 <header><h1>体重与用药日记</h1><p>记录每次称重和奥利司他服用时间。</p></header>
+<section class="panel plan" aria-labelledby="planTitle">
+<h2 id="planTitle">明天的提醒</h2>
+<p>起床后把药放进随身包。你提供的计划是午餐后、晚餐后各 1 粒。用餐结束时核对说明书，服用后记下实际时间。</p>
+<p class="muted">奥利司他减少膳食脂肪吸收。没吃这餐或这餐不含脂肪时，按说明书可跳过。部分 120 mg 产品注明餐时或餐后 1 小时内，部分 60 mg 产品注明随餐服用。实际用法以你手头的说明书或药师指导为准。</p>
+<p><a href="https://www.lunan.com.cn/Product/Product/instruction/id/1.html">120 mg 说明书示例</a> · <a href="https://www.lunan.com.cn/Product/Product/instruction/id/174.html">60 mg 说明书示例</a></p>
+<form id="planForm">
+<div class="schedule">
+<label>提醒日期<input id="planDate" type="date" required></label>
+<label>起床带药<input id="wakeTime" type="time" value="07:00" required></label>
+<label>午餐提醒<input id="lunchTime" type="time" value="12:30" required></label>
+<label>晚餐提醒<input id="dinnerTime" type="time" value="18:30" required></label>
+</div>
+<button>下载手机日历提醒</button>
+<small>时间可改成你的作息。打开下载的 .ics 文件并添加到手机日历，允许日历通知后，关闭网页也能收到提醒。</small>
+</form>
+</section>
 <section class="stats" aria-label="记录摘要">
 <div class="panel"><span>最近体重</span><strong id="latest">—</strong></div>
 <div class="panel"><span>较上次变化</span><strong id="change">—</strong></div>
@@ -198,15 +218,43 @@ $('export').onclick = () => {
   try {
     const lines = read().sort((a, b) => b.time.localeCompare(a.time)).map(record =>
       [record.kind === 'weight' ? '体重' : '奥利司他', record.time.replace('T', ' '), record.kg ?? ''].join(','));
-    const url = URL.createObjectURL(new Blob(['\ufeff类别,本地时间,体重(kg)\r\n' + lines.join('\r\n')], {type:'text/csv;charset=utf-8'}));
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = '体重与用药日记.csv';
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    download('\ufeff类别,本地时间,体重(kg)\r\n' + lines.join('\r\n'), 'text/csv', '体重与用药日记.csv');
   } catch {
     $('status').textContent = '导出失败，请检查浏览器存储设置。';
   }
+};
+function download(content, type, filename) {
+  const url = URL.createObjectURL(new Blob([content], {type: type + ';charset=utf-8'}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+const tomorrow = new Date();
+tomorrow.setDate(tomorrow.getDate() + 1);
+$('planDate').value = localTime(tomorrow).slice(0, 10);
+function calendar(date, reminders, now = new Date()) {
+  const stamp = now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+  const day = date.replace(/-/g, '');
+  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Weight Journal//Reminders//ZH', 'CALSCALE:GREGORIAN'];
+  for (const [id, time, title] of reminders) {
+    lines.push('BEGIN:VEVENT', 'UID:' + day + '-' + id + '@personal-weight-journal',
+      'DTSTAMP:' + stamp, 'DTSTART:' + day + 'T' + time.replace(':', '') + '00',
+      'DURATION:PT5M', 'SUMMARY:' + title, 'BEGIN:VALARM', 'TRIGGER:PT0S',
+      'ACTION:DISPLAY', 'DESCRIPTION:' + title, 'END:VALARM', 'END:VEVENT');
+  }
+  return lines.concat('END:VCALENDAR', '').join('\r\n');
+}
+$('planForm').onsubmit = event => {
+  event.preventDefault();
+  const date = $('planDate').value;
+  const reminders = [
+    ['wake', $('wakeTime').value, '起床后把药放进随身包'],
+    ['lunch', $('lunchTime').value, '午餐时核对说明书｜用后记录'],
+    ['dinner', $('dinnerTime').value, '晚餐时核对说明书｜用后记录']
+  ];
+  download(calendar(date, reminders), 'text/calendar', '日记提醒-' + date + '.ics');
 };
 window.addEventListener('resize', render);
 window.addEventListener('storage', event => { if (event.key === key || event.key === null) render(); });
